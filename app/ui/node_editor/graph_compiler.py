@@ -420,6 +420,10 @@ def graph_to_macro(scene: NodeScene) -> List[Dict[str, Any]]:
                 if action_type == "key_down":
                     step["hold_duration"] = props.get("hold_duration", 0)
                     step["auto_repeat"] = bool(props.get("auto_repeat", True))
+                    if "repeat_delay" in props and props["repeat_delay"] is not None:
+                        step["repeat_delay"] = int(props["repeat_delay"])
+                    if "repeat_interval" in props and props["repeat_interval"] is not None:
+                        step["repeat_interval"] = int(props["repeat_interval"])
                 current_dt += 50
                 step["dt"] = current_dt
 

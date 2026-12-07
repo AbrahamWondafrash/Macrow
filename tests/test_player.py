@@ -211,6 +211,82 @@ class TestMacroPlayer(unittest.TestCase):
         self.player._execute_graph_pass(steps)
         self.mock_sim.click.assert_called_once_with(50, 50, "left")
 
+    def test_recorded_key_tap_no_auto_repeat_and_exact_pause_graph_pass(self):
+        # Recorded non-repeating tap (auto_repeat=False) + 80ms hold delay + 100ms pause + second tap
+        # Must NOT emit extra repeat pulses, and delays must be honored without extra +30ms padding per step
+        steps = [
+            {"id": "kd1", "type": "key_down", "vk": 65, "key": "A", "auto_repeat": False, "next": "d1"},
+            {"id": "d1", "type": "delay", "duration": 80, "next": "ku1"},
+            {"id": "ku1", "type": "key_up", "vk": 65, "key": "A", "next": "d2"},
+            {"id": "d2", "type": "delay", "duration": 100, "next": "kd2"},
+            {"id": "kd2", "type": "key_down", "vk": 66, "key": "B", "auto_repeat": False, "next": "d3"},
+            {"id": "d3", "type": "delay", "duration": 60, "next": "ku2"},
+            {"id": "ku2", "type": "key_up", "vk": 66, "key": "B", "next": None},
+        ]
+        t0 = time.perf_counter()
+        self.player.play(steps, speed=1.0, repeat=False)
+        for _ in range(50):
+            if not self.player.is_playing():
+                break
+            time.sleep(0.02)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+        self.assertFalse(self.player.is_playing())
+        # Exact call counts: 1 down & 1 up for A (65), 1 down & 1 up for B (66)
+        self.assertEqual(
+            [c.args[0] for c in self.mock_sim.key_down.call_args_list],
+            [65, 66],
+        )
+        self.assertEqual(
+            [c.args[0] for c in self.mock_sim.key_up.call_args_list],
+            [65, 66],
+        )
+        self.assertGreaterEqual(elapsed_ms, 220.0)
+        self.assertLess(elapsed_ms, 340.0)
+
+    def test_recorded_long_hold_respects_repeat_delay_and_release(self):
+        # Recorded long hold: waits repeat_delay (100ms) before typematic pulses start every 30ms, then stops on key_up
+        steps = [
+            {"id": "kd", "type": "key_down", "vk": 87, "key": "W", "hold_duration": 0, "auto_repeat": True, "repeat_delay": 100, "repeat_interval": 30, "next": "d"},
+            {"id": "d", "type": "delay", "duration": 210, "next": "ku"},
+            {"id": "ku", "type": "key_up", "vk": 87, "key": "W", "next": None},
+        ]
+        self.player.play(steps, speed=1.0, repeat=False)
+        for _ in range(50):
+            if not self.player.is_playing():
+                break
+            time.sleep(0.02)
+
+        self.assertFalse(self.player.is_playing())
+        # 1 initial key_down + repeats after 100ms delay during 210ms hold
+        self.assertGreaterEqual(self.mock_sim.key_down.call_count, 3)
+        self.assertLessEqual(self.mock_sim.key_down.call_count, 6)
+        self.mock_sim.key_up.assert_called_with(87)
+
+    def test_recorded_key_pauses_and_holds_exact_linear_pass(self):
+        from app.core.recorder import MacroRecorder
+
+        rec = MacroRecorder()
+        rec.is_recording = True
+        rec._record_key_event(vk=65, is_up=False, dt=20)
+        rec._record_key_event(vk=65, is_up=True, dt=80)
+        rec._record_key_event(vk=66, is_up=False, dt=180)
+        rec._record_key_event(vk=66, is_up=True, dt=240)
+        steps = rec.get_steps()
+
+        t0 = time.perf_counter()
+        self.player.play(steps, speed=1.0, repeat=False)
+        for _ in range(50):
+            if not self.player.is_playing():
+                break
+            time.sleep(0.02)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+        self.assertFalse(self.player.is_playing())
+        self.assertEqual([c.args[0] for c in self.mock_sim.key_down.call_args_list], [65, 66])
+        self.assertEqual([c.args[0] for c in self.mock_sim.key_up.call_args_list], [65, 66])
+        self.assertGreaterEqual(elapsed_ms, 210.0)
+
 
 if __name__ == "__main__":
     unittest.main()

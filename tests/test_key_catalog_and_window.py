@@ -180,5 +180,202 @@ class TestSimulatorAndPlayerKeyExecution(unittest.TestCase):
         mock_sim.key_press.assert_called_with(13)
 
 
+class TestMacroRecorderKeyTiming(unittest.TestCase):
+    def test_recorder_records_hold_waits_and_pauses_between_key_presses(self):
+        from app.core.recorder import MacroRecorder
+
+        rec = MacroRecorder()
+        rec.is_recording = True
+
+        # Tap 'A' for 75ms
+        rec._record_key_event(vk=65, is_up=False, dt=200)
+        rec._record_key_event(vk=65, is_up=True, dt=275)
+
+        # Pause 900ms, then press & hold 'W' for 1400ms (with OS typematic auto-repeats)
+        rec._record_key_event(vk=87, is_up=False, dt=1175)
+        rec._record_key_event(vk=87, is_up=False, dt=1675)  # OS repeat starts at +500ms
+        rec._record_key_event(vk=87, is_up=False, dt=1708)  # OS repeat +33ms
+        rec._record_key_event(vk=87, is_up=False, dt=1741)  # OS repeat +33ms
+        rec._record_key_event(vk=87, is_up=True, dt=2575)
+
+        steps = rec.get_steps()
+        types = [s["type"] for s in steps]
+        self.assertEqual(
+            types,
+            ["key_down", "delay", "key_up", "delay", "key_down", "delay", "key_up"],
+        )
+
+        # A tap: auto_repeat=False, exact 75ms hold wait
+        self.assertEqual(steps[0]["vk"], 65)
+        self.assertFalse(steps[0]["auto_repeat"])
+        self.assertEqual(steps[1]["duration"], 75)
+        self.assertEqual(steps[2]["vk"], 65)
+
+        # Pause between A up and W down: exact 900ms
+        self.assertEqual(steps[3]["duration"], 900)
+
+        # W hold: deduplicated single key_down with typematic metadata + exact 1400ms hold wait
+        self.assertEqual(steps[4]["vk"], 87)
+        self.assertTrue(steps[4]["auto_repeat"])
+        self.assertEqual(steps[4]["repeat_delay"], 500)
+        self.assertEqual(steps[4]["repeat_interval"], 33)
+        self.assertEqual(steps[5]["duration"], 1400)
+        self.assertEqual(steps[6]["vk"], 87)
+
+    def test_recorder_overlapping_chord_and_modifier_no_repeat(self):
+        from app.core.recorder import MacroRecorder
+
+        rec = MacroRecorder()
+        rec.is_recording = True
+
+        # Hold Left Shift (160) with OS repeats -> wait 250ms -> press C -> wait 60ms -> release C -> wait 300ms -> release Shift
+        rec._record_key_event(vk=160, is_up=False, dt=100)
+        rec._record_key_event(vk=160, is_up=False, dt=300)  # Modifier repeat must not enable auto_repeat
+        rec._record_key_event(vk=67, is_up=False, dt=350)
+        rec._record_key_event(vk=67, is_up=True, dt=410)
+        rec._record_key_event(vk=160, is_up=True, dt=710)
+
+        steps = rec.get_steps()
+        self.assertEqual(
+            [s["type"] for s in steps],
+            ["key_down", "delay", "key_down", "delay", "key_up", "delay", "key_up"],
+        )
+        self.assertFalse(steps[0]["auto_repeat"])  # Modifier never repeats
+        self.assertEqual(steps[1]["duration"], 250)
+        self.assertEqual(steps[3]["duration"], 60)
+        self.assertEqual(steps[5]["duration"], 300)
+
+        # Convert to node graph and ensure all 7 steps appear as connected nodes
+        scene = NodeScene()
+        macro_to_graph(steps, scene)
+        self.assertEqual(len(scene.nodes), 8)  # Start + 7 action/delay nodes
+        compiled = graph_to_macro(scene)
+        self.assertEqual([s["type"] for s in compiled], [s["type"] for s in steps])
+        self.assertEqual(compiled[1]["duration"], 250)
+        self.assertEqual(compiled[3]["duration"], 60)
+        self.assertEqual(compiled[5]["duration"], 300)
+
+
+class TestKeyCatalogDropdownKeyboardCapture(unittest.TestCase):
+    def test_open_dropdown_pressing_windows_key_selects_vk_91(self):
+        from PyQt6.QtCore import Qt, QEvent
+        from PyQt6.QtGui import QKeyEvent
+        from PyQt6.QtWidgets import QSpinBox
+        from app.ui.node_editor.inspector import PropertyInspector, KeyCatalogComboBox
+
+        scene = NodeScene()
+        node = ActionNodeItem("key_press", {"key": "A", "vk": 65})
+        scene.add_node(node)
+
+        inspector = PropertyInspector(scene)
+        inspector.set_node(node)
+
+        combo = inspector.findChild(KeyCatalogComboBox)
+        self.assertIsNotNone(combo)
+        spin_vk = inspector.findChild(QSpinBox)
+        self.assertIsNotNone(spin_vk)
+        self.assertEqual(spin_vk.value(), 65)
+
+        # Open dropdown and press Windows key (Qt.Key_Meta / VK 91)
+        combo.showPopup()
+        self.assertTrue(combo._popup_open)
+        ev_win = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Meta, Qt.KeyboardModifier.NoModifier)
+        combo.eventFilter(combo.view(), ev_win)
+
+        self.assertEqual(node.properties["vk"], 91)
+        self.assertEqual(spin_vk.value(), 91)
+        self.assertIn("Windows Key", combo.currentText())
+        self.assertIn("VK 91", combo.currentText())
+        self.assertFalse(combo._popup_open)
+
+    def test_open_dropdown_selects_numpad_tab_escape_and_enter_variants(self):
+        from PyQt6.QtCore import Qt, QEvent
+        from PyQt6.QtGui import QKeyEvent
+        from PyQt6.QtWidgets import QSpinBox
+        from app.ui.node_editor.inspector import PropertyInspector, KeyCatalogComboBox
+
+        scene = NodeScene()
+        node = ActionNodeItem("key_down", {"key": "Shift", "vk": 16})
+        scene.add_node(node)
+
+        inspector = PropertyInspector(scene)
+        inspector.set_node(node)
+        combo = inspector.findChild(KeyCatalogComboBox)
+        spin_vk = next(s for s in inspector.findChildren(QSpinBox) if s.maximum() == 255)
+
+        # 1. Numpad 5 -> VK 101
+        combo.showPopup()
+        combo.eventFilter(combo.view(), QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_5, Qt.KeyboardModifier.KeypadModifier))
+        self.assertEqual(node.properties["vk"], 101)
+        self.assertEqual(spin_vk.value(), 101)
+        self.assertIn("Num 5", combo.currentText())
+
+        # 2. Tab -> VK 9
+        combo.showPopup()
+        combo.eventFilter(combo.view(), QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Tab, Qt.KeyboardModifier.NoModifier))
+        self.assertEqual(node.properties["vk"], 9)
+        self.assertIn("Tab", combo.currentText())
+
+        # 3. Escape -> VK 27 (chooses Escape instead of just cancelling)
+        combo.showPopup()
+        combo.eventFilter(combo.view(), QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier))
+        self.assertEqual(node.properties["vk"], 27)
+        self.assertIn("Escape", combo.currentText())
+
+        # 4. Main Return -> Enter (Return) (VK 13) vs Numpad Enter -> Num Enter (VK 13)
+        combo.showPopup()
+        combo.eventFilter(combo.view(), QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Return, Qt.KeyboardModifier.NoModifier))
+        self.assertEqual(node.properties["vk"], 13)
+        self.assertIn("Enter (Return)", combo.currentText())
+
+        combo.showPopup()
+        combo.eventFilter(combo.view(), QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Enter, Qt.KeyboardModifier.KeypadModifier))
+        self.assertEqual(node.properties["vk"], 13)
+        self.assertIn("Num Enter", combo.currentText())
+
+        # 5. Low-level hook direct VK capture (e.g. VK 91 LWin, VK 161 RShift)
+        combo.showPopup()
+        combo._on_captured_vk(161, False)
+        self.assertEqual(node.properties["vk"], 161)
+        self.assertIn("Right Shift", combo.currentText())
+
+    def test_recorder_stop_closes_held_keys_with_wait_delay(self):
+        from app.core.recorder import MacroRecorder
+
+        rec = MacroRecorder()
+        rec.is_recording = True
+        rec.start_time = 0.0  # ensure _get_dt returns small or mocked value
+        rec._record_key_event(vk=87, is_up=False, dt=100)
+        # Simulate user releasing stop after 500ms while W still held
+        rec._get_dt = lambda: 600
+        steps, total_dur = rec.stop()
+        self.assertEqual([s["type"] for s in steps], ["key_down", "delay", "key_up"])
+        self.assertEqual(steps[1]["duration"], 500)
+        self.assertEqual(steps[2]["vk"], 87)
+        self.assertEqual(total_dur, 600)
+
+    def test_visible_combo_popup_hook_starts_and_stops_cleanly(self):
+        from app.ui.node_editor.inspector import PropertyInspector, KeyCatalogComboBox
+
+        scene = NodeScene()
+        node = ActionNodeItem("key_press", {"key": "A", "vk": 65})
+        scene.add_node(node)
+        inspector = PropertyInspector(scene)
+        inspector.set_node(node)
+        inspector.show()
+        app.processEvents()
+
+        combo = inspector.findChild(KeyCatalogComboBox)
+        combo.showPopup()
+        app.processEvents()
+        self.assertTrue(combo._popup_open)
+        combo._on_captured_vk(91, True)
+        app.processEvents()
+        self.assertFalse(combo._popup_open)
+        self.assertEqual(node.properties["vk"], 91)
+        combo._hook.force_stop()
+        inspector.close()
+
+
 if __name__ == "__main__":
     unittest.main()

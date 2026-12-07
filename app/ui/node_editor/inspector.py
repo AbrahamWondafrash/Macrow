@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import os
+import sys
+import time
+import ctypes
+import threading
+from ctypes import wintypes
 from typing import Optional, TYPE_CHECKING, List, Tuple, Any, Callable
-from PyQt6.QtCore import Qt, pyqtSignal, QPoint
-from PyQt6.QtGui import QPixmap, QFont, QColor
+from PyQt6.QtCore import Qt, pyqtSignal, QPoint, QEvent, QTimer
+from PyQt6.QtGui import QPixmap, QFont, QColor, QKeyEvent
 from PyQt6.QtWidgets import (
     QWidget,
     QVBoxLayout,
@@ -51,6 +56,394 @@ from app.ui.indicator import RegionHighlightOverlay
 
 if TYPE_CHECKING:
     from app.ui.node_editor.node_scene import NodeScene
+
+
+_QT_KEY_TO_VK_MAP = {
+    Qt.Key.Key_Backspace: 0x08,
+    Qt.Key.Key_Tab: 0x09,
+    Qt.Key.Key_Backtab: 0x09,
+    Qt.Key.Key_Pause: 0x13,
+    Qt.Key.Key_CapsLock: 0x14,
+    Qt.Key.Key_Escape: 0x1B,
+    Qt.Key.Key_Space: 0x20,
+    Qt.Key.Key_PageUp: 0x21,
+    Qt.Key.Key_PageDown: 0x22,
+    Qt.Key.Key_End: 0x23,
+    Qt.Key.Key_Home: 0x24,
+    Qt.Key.Key_Left: 0x25,
+    Qt.Key.Key_Up: 0x26,
+    Qt.Key.Key_Right: 0x27,
+    Qt.Key.Key_Down: 0x28,
+    Qt.Key.Key_Print: 0x2C,
+    Qt.Key.Key_SysReq: 0x2C,
+    Qt.Key.Key_Insert: 0x2D,
+    Qt.Key.Key_Delete: 0x2E,
+    Qt.Key.Key_Shift: 0x10,
+    Qt.Key.Key_Control: 0x11,
+    Qt.Key.Key_Alt: 0x12,
+    Qt.Key.Key_AltGr: 0xA5,
+    Qt.Key.Key_Meta: 0x5B,
+    Qt.Key.Key_Super_L: 0x5B,
+    Qt.Key.Key_Super_R: 0x5C,
+    Qt.Key.Key_Menu: 0x5D,
+    Qt.Key.Key_NumLock: 0x90,
+    Qt.Key.Key_ScrollLock: 0x91,
+    # Punctuation & Symbols (US layout VK codes)
+    Qt.Key.Key_Semicolon: 0xBA,
+    Qt.Key.Key_Colon: 0xBA,
+    Qt.Key.Key_Equal: 0xBB,
+    Qt.Key.Key_Plus: 0xBB,
+    Qt.Key.Key_Comma: 0xBC,
+    Qt.Key.Key_Less: 0xBC,
+    Qt.Key.Key_Minus: 0xBD,
+    Qt.Key.Key_Underscore: 0xBD,
+    Qt.Key.Key_Period: 0xBE,
+    Qt.Key.Key_Greater: 0xBE,
+    Qt.Key.Key_Slash: 0xBF,
+    Qt.Key.Key_Question: 0xBF,
+    Qt.Key.Key_QuoteLeft: 0xC0,
+    Qt.Key.Key_AsciiTilde: 0xC0,
+    Qt.Key.Key_BracketLeft: 0xDB,
+    Qt.Key.Key_BraceLeft: 0xDB,
+    Qt.Key.Key_Backslash: 0xDC,
+    Qt.Key.Key_Bar: 0xDC,
+    Qt.Key.Key_BracketRight: 0xDD,
+    Qt.Key.Key_BraceRight: 0xDD,
+    Qt.Key.Key_Apostrophe: 0xDE,
+    Qt.Key.Key_QuoteDbl: 0xDE,
+    # Media & Volume Controls
+    Qt.Key.Key_VolumeMute: 0xAD,
+    Qt.Key.Key_VolumeDown: 0xAE,
+    Qt.Key.Key_VolumeUp: 0xAF,
+    Qt.Key.Key_MediaNext: 0xB0,
+    Qt.Key.Key_MediaPrevious: 0xB1,
+    Qt.Key.Key_MediaStop: 0xB2,
+    Qt.Key.Key_MediaPlay: 0xB3,
+    Qt.Key.Key_MediaTogglePlayPause: 0xB3,
+}
+
+
+def qt_key_to_vk(
+    qt_key: int,
+    modifiers: Qt.KeyboardModifier = Qt.KeyboardModifier.NoModifier,
+    native_vk: int = 0,
+    native_sc: int = 0,
+) -> Tuple[Optional[int], Optional[bool]]:
+    """Resolve a Qt key event into (win32_vk, is_extended)."""
+    is_keypad = bool(modifiers & Qt.KeyboardModifier.KeypadModifier)
+
+    if 1 <= int(native_vk or 0) <= 255:
+        n_vk = int(native_vk)
+        if n_vk == 0x0D:
+            return 0x0D, True if (qt_key == Qt.Key.Key_Enter or is_keypad) else False
+        return n_vk, (True if is_keypad else None)
+
+    if qt_key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+        return 0x0D, True if (qt_key == Qt.Key.Key_Enter or is_keypad) else False
+
+    if is_keypad:
+        if Qt.Key.Key_0 <= qt_key <= Qt.Key.Key_9:
+            return 0x60 + (int(qt_key) - int(Qt.Key.Key_0)), False
+        keypad_ops = {
+            Qt.Key.Key_Asterisk: (0x6A, False),
+            Qt.Key.Key_Plus: (0x6B, False),
+            Qt.Key.Key_Minus: (0x6D, False),
+            Qt.Key.Key_Period: (0x6E, False),
+            Qt.Key.Key_Comma: (0x6E, False),
+            Qt.Key.Key_Slash: (0x6F, True),
+        }
+        if qt_key in keypad_ops:
+            return keypad_ops[qt_key]
+
+    if Qt.Key.Key_A <= qt_key <= Qt.Key.Key_Z:
+        return int(qt_key), False
+    if Qt.Key.Key_0 <= qt_key <= Qt.Key.Key_9:
+        return int(qt_key), False
+    if Qt.Key.Key_F1 <= qt_key <= Qt.Key.Key_F24:
+        return 0x70 + (int(qt_key) - int(Qt.Key.Key_F1)), False
+
+    if qt_key in _QT_KEY_TO_VK_MAP:
+        return _QT_KEY_TO_VK_MAP[qt_key], None
+
+    return None, None
+
+
+class _PopupKeyCaptureHook:
+    """Temporary Win32 WH_KEYBOARD_LL hook active only while the Key Catalog dropdown is open.
+    Intercepts OS/system keys (including Windows Key VK 91/92, modifiers, PrintScreen, Tab, Esc, Enter)
+    and suppresses OS activation (such as Windows Start Menu) on both press and matching release.
+    """
+
+    def __init__(self, on_key_callback: Callable[[int, bool], None]):
+        self._on_key_callback = on_key_callback
+        self._lock = threading.Lock()
+        self._capture_active = False
+        self._suppressed_vks = set()
+        self._thread = None
+        self._thread_id = None
+        self._hook = None
+        self._proc = None
+        self._ready_event = threading.Event()
+        self._safety_timer = None
+
+    def start(self):
+        if sys.platform != "win32":
+            return
+        with self._lock:
+            self._cancel_safety_timer()
+            self._capture_active = True
+            self._suppressed_vks.clear()
+            if self._thread and self._thread.is_alive():
+                return
+            self._ready_event.clear()
+            self._thread = threading.Thread(target=self._loop, daemon=True)
+            self._thread.start()
+        self._ready_event.wait(timeout=0.5)
+
+    def stop(self, wait_for_suppressed: bool = False):
+        with self._lock:
+            self._capture_active = False
+            if wait_for_suppressed and self._suppressed_vks and self._thread and self._thread.is_alive():
+                self._cancel_safety_timer()
+                self._safety_timer = threading.Timer(1.2, self.force_stop)
+                self._safety_timer.daemon = True
+                self._safety_timer.start()
+                return
+        self.force_stop()
+
+    def force_stop(self):
+        from app.core.win32_api import user32, WM_QUIT
+        with self._lock:
+            self._capture_active = False
+            self._suppressed_vks.clear()
+            self._cancel_safety_timer()
+            tid = self._thread_id
+            thr = self._thread
+        if tid:
+            try:
+                user32.PostThreadMessageW(tid, WM_QUIT, 0, 0)
+            except Exception:
+                pass
+        if thr and thr.is_alive() and threading.current_thread() != thr:
+            thr.join(timeout=0.4)
+
+    def _cancel_safety_timer(self):
+        if self._safety_timer is not None:
+            try:
+                self._safety_timer.cancel()
+            except Exception:
+                pass
+            self._safety_timer = None
+
+    def _loop(self):
+        from app.core.win32_api import (
+            user32,
+            kernel32,
+            HOOKPROC,
+            KBDLLHOOKSTRUCT,
+            WH_KEYBOARD_LL,
+            WM_KEYDOWN,
+            WM_KEYUP,
+            WM_SYSKEYDOWN,
+            WM_SYSKEYUP,
+            SYNTHETIC_EXTRA_INFO,
+        )
+
+        self._thread_id = kernel32.GetCurrentThreadId()
+
+        def _proc(nCode, wParam, lParam):
+            try:
+                if nCode >= 0:
+                    kb = KBDLLHOOKSTRUCT.from_address(lParam)
+                    if kb.dwExtraInfo == SYNTHETIC_EXTRA_INFO:
+                        return user32.CallNextHookEx(self._hook, nCode, wParam, lParam)
+                    vk = int(kb.vkCode)
+                    if vk == 0xE7:  # VK_PACKET
+                        return user32.CallNextHookEx(self._hook, nCode, wParam, lParam)
+                    is_up = wParam in (WM_KEYUP, WM_SYSKEYUP)
+                    is_ext = bool(kb.flags & 0x01)
+
+                    if is_up:
+                        should_quit = False
+                        suppressed = False
+                        with self._lock:
+                            if vk in self._suppressed_vks:
+                                self._suppressed_vks.discard(vk)
+                                suppressed = True
+                                if not self._capture_active and not self._suppressed_vks:
+                                    should_quit = True
+                        if should_quit and self._thread_id:
+                            user32.PostThreadMessageW(self._thread_id, 0x0012, 0, 0)
+                        if suppressed:
+                            return 1
+                        return user32.CallNextHookEx(self._hook, nCode, wParam, lParam)
+
+                    if wParam in (WM_KEYDOWN, WM_SYSKEYDOWN):
+                        suppress_repeat = False
+                        trigger_cb = None
+                        with self._lock:
+                            if vk in self._suppressed_vks and not self._capture_active:
+                                suppress_repeat = True
+                            elif self._capture_active and 1 <= vk <= 255:
+                                ctrl = bool(user32.GetAsyncKeyState(0x11) & 0x8000)
+                                alt = bool(user32.GetAsyncKeyState(0x12) & 0x8000)
+                                if not (ctrl and alt and vk in (0x1B, 0x2E)):
+                                    self._capture_active = False
+                                    self._suppressed_vks.add(vk)
+                                    trigger_cb = self._on_key_callback
+                        if suppress_repeat:
+                            return 1
+                        if trigger_cb is not None:
+                            try:
+                                trigger_cb(vk, is_ext)
+                            except Exception:
+                                pass
+                            return 1
+            except Exception:
+                pass
+            return user32.CallNextHookEx(self._hook, nCode, wParam, lParam)
+
+        self._proc = HOOKPROC(_proc)
+        self._hook = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._proc, None, 0)
+        self._ready_event.set()
+
+        msg = wintypes.MSG()
+        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            user32.TranslateMessage(ctypes.byref(msg))
+            user32.DispatchMessageW(ctypes.byref(msg))
+
+        if self._hook:
+            user32.UnhookWindowsHookEx(self._hook)
+            self._hook = None
+        self._thread_id = None
+
+
+class KeyCatalogComboBox(QComboBox):
+    """Dropdown that captures any physical keyboard key press while open and selects the matching VK."""
+
+    _hw_key_captured = pyqtSignal(int, bool)
+    unlisted_vk_captured = pyqtSignal(int)
+
+    def __init__(self, parent=None, enable_native_hook: bool = True):
+        super().__init__(parent)
+        self.enable_native_hook = enable_native_hook
+        self._popup_open = False
+        self._installed_filters = set()
+        self._last_capture_key = None
+        self._last_capture_ts = 0.0
+
+        hook = _PopupKeyCaptureHook(lambda vk, is_ext: self._hw_key_captured.emit(vk, is_ext))
+        self._hook = hook
+        self._hw_key_captured.connect(self._on_captured_vk)
+        self.destroyed.connect(lambda _=None, h=hook: h.force_stop())
+
+    def _ensure_event_filters(self):
+        targets = [self, self.view()]
+        popup_win = self.view().window() if self.view() else None
+        if popup_win is not None and popup_win is not self.window():
+            targets.append(popup_win)
+        for target in targets:
+            if target is not None and id(target) not in self._installed_filters:
+                target.installEventFilter(self)
+                self._installed_filters.add(id(target))
+
+    def showPopup(self):
+        self._popup_open = True
+        self._last_capture_key = None
+        self._last_capture_ts = 0.0
+        super().showPopup()
+        self._ensure_event_filters()
+        if self.enable_native_hook and sys.platform == "win32" and self.isVisible():
+            self._hook.start()
+
+    def hidePopup(self):
+        self._popup_open = False
+        self._hook.stop(wait_for_suppressed=True)
+        super().hidePopup()
+
+    def hideEvent(self, event):
+        self._popup_open = False
+        self._hook.stop(wait_for_suppressed=True)
+        super().hideEvent(event)
+
+    def find_index_for_vk(
+        self, vk: int, is_extended: Optional[bool] = None, preferred_name: str = ""
+    ) -> int:
+        matches = [i for i in range(self.count()) if self.itemData(i) == vk]
+        if not matches:
+            return -1
+        if len(matches) == 1:
+            return matches[0]
+        if is_extended is not None:
+            for idx in matches:
+                is_num_entry = "num " in self.itemText(idx).strip().lower()
+                if is_extended == is_num_entry:
+                    return idx
+        if preferred_name:
+            want_num = "num" in preferred_name.lower()
+            for idx in matches:
+                is_num_entry = "num " in self.itemText(idx).strip().lower()
+                if want_num == is_num_entry:
+                    return idx
+        return matches[0]
+
+    def _on_captured_vk(self, vk: int, is_extended: Optional[bool] = None):
+        now = time.monotonic()
+        cap_key = (vk, is_extended)
+        if getattr(self, "_last_capture_key", None) == cap_key and (now - self._last_capture_ts) < 0.08:
+            return
+        self._last_capture_key = cap_key
+        self._last_capture_ts = now
+        self._popup_open = False
+
+        idx = self.find_index_for_vk(vk, is_extended=is_extended)
+        if idx >= 0:
+            self.setCurrentIndex(idx)
+        elif 1 <= vk <= 255:
+            self.unlisted_vk_captured.emit(vk)
+
+        if self.view() and self.view().isVisible():
+            self.hidePopup()
+        else:
+            self._hook.stop(wait_for_suppressed=True)
+
+    def _handle_qt_key_event(self, event: QKeyEvent) -> bool:
+        if not self._popup_open:
+            return False
+        vk, is_ext = qt_key_to_vk(
+            event.key(),
+            event.modifiers(),
+            native_vk=event.nativeVirtualKey(),
+            native_sc=event.nativeScanCode(),
+        )
+        if vk is not None:
+            event.accept()
+            self._on_captured_vk(vk, is_ext)
+            return True
+        return False
+
+    def keyPressEvent(self, event: QKeyEvent):
+        if self._popup_open and self._handle_qt_key_event(event):
+            return
+        super().keyPressEvent(event)
+
+    def eventFilter(self, obj, event):
+        if self._popup_open:
+            etype = event.type()
+            if etype == QEvent.Type.ShortcutOverride:
+                vk, _ = qt_key_to_vk(
+                    event.key(),
+                    event.modifiers(),
+                    native_vk=event.nativeVirtualKey(),
+                    native_sc=event.nativeScanCode(),
+                )
+                if vk is not None:
+                    event.accept()
+                    return True
+            elif etype == QEvent.Type.KeyPress:
+                if self._handle_qt_key_event(event):
+                    return True
+        return super().eventFilter(obj, event)
 
 
 class PropertyInspector(QWidget):
@@ -1081,9 +1474,12 @@ class PropertyInspector(QWidget):
             spin_vk.setValue(vk_val)
             row_vk.addWidget(spin_vk)
 
-            # Categorized complete keys dropdown
-            combo_keys = QComboBox()
+            # Categorized complete keys dropdown (with live physical keyboard capture while open)
+            combo_keys = KeyCatalogComboBox()
             combo_keys.setMaxVisibleItems(25)
+            combo_keys.setToolTip(
+                "Click to show the dropdown, then press any keyboard key (including Windows key, Numpad, Shift/Ctrl/Alt, F1-F24) to select it instantly."
+            )
             
             # Populate from complete KEY_CATALOG_GROUPS
             model = combo_keys.model()
@@ -1103,15 +1499,14 @@ class PropertyInspector(QWidget):
                     item_row += 1
 
             # Select matching item
-            def _sync_combo_to_vk(code):
-                for i in range(combo_keys.count()):
-                    if combo_keys.itemData(i) == code:
-                        combo_keys.blockSignals(True)
-                        combo_keys.setCurrentIndex(i)
-                        combo_keys.blockSignals(False)
-                        break
+            def _sync_combo_to_vk(code, preferred_name: str = ""):
+                idx = combo_keys.find_index_for_vk(code, preferred_name=preferred_name)
+                if idx >= 0:
+                    combo_keys.blockSignals(True)
+                    combo_keys.setCurrentIndex(idx)
+                    combo_keys.blockSignals(False)
 
-            _sync_combo_to_vk(vk_val)
+            _sync_combo_to_vk(vk_val, preferred_name=str(node.properties.get("key", "")))
 
             def _apply_key(name: str, code: int):
                 node.properties["key"] = name
@@ -1119,7 +1514,7 @@ class PropertyInspector(QWidget):
                 spin_vk.blockSignals(True)
                 spin_vk.setValue(code)
                 spin_vk.blockSignals(False)
-                _sync_combo_to_vk(code)
+                _sync_combo_to_vk(code, preferred_name=name)
                 node.update()
                 self.property_changed.emit()
 
@@ -1148,8 +1543,13 @@ class PropertyInspector(QWidget):
                     _apply_key(clean_name, code)
 
             combo_keys.currentIndexChanged.connect(on_key_preset)
+            combo_keys.unlisted_vk_captured.connect(lambda code: _apply_key(get_name_for_vk(code), code))
             kb_layout.addWidget(QLabel("Full Key Catalog (All Keys & Numpad):"))
             kb_layout.addWidget(combo_keys)
+            lbl_capture_hint = QLabel("Tip: Open dropdown and press any key (e.g. Win key → VK 91) to auto-select.")
+            lbl_capture_hint.setWordWrap(True)
+            lbl_capture_hint.setStyleSheet("color: #94a3b8; font-size: 10px;")
+            kb_layout.addWidget(lbl_capture_hint)
 
             def on_vk_change(v):
                 c_name = get_name_for_vk(v)

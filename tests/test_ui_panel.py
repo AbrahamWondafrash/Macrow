@@ -194,6 +194,19 @@ class TestUIPanel(unittest.TestCase):
         for s in path_steps[:3]:
             self.assertFalse(s.get("direct_jump", True))
 
+    def test_process_recorded_steps_preserves_key_hold_duration_across_moves(self):
+        raw_steps = [
+            {"type": "key_down", "vk": 160, "key": "Left Shift", "dt": 100, "auto_repeat": False},
+            {"type": "delay", "duration": 20, "dt": 120},
+            {"type": "move", "x": 10, "y": 10, "dt": 120},
+            {"type": "move", "x": 200, "y": 200, "dt": 620},
+            {"type": "key_up", "vk": 160, "key": "Left Shift", "dt": 620},
+        ]
+        direct_steps = self.panel._process_recorded_steps(raw_steps, default_direct_move=True)
+        # Collapsed 500ms move span while Left Shift is held must preserve total wait (20 + 500 = 520ms)
+        self.assertEqual([s["type"] for s in direct_steps], ["key_down", "delay", "move", "key_up"])
+        self.assertEqual(direct_steps[1]["duration"], 520)
+
     def test_editor_window_save_confirmation_and_toolbar(self):
         from app.ui.node_editor import MacroNodeEditorWindow
         from app.ui.node_editor.node_items import ActionNodeItem

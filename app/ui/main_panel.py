@@ -710,12 +710,21 @@ class MacrowPanel(QWidget):
 
         # default_direct_move is True: collapse consecutive move streams into single target move
         compacted = []
+        held_vks = set()
         i = 0
         n = len(steps)
         while i < n:
             step = steps[i]
             st_type = step.get("type")
-            if st_type == "move":
+            if st_type == "key_down":
+                vk_val = step.get("vk") or step.get("key")
+                if vk_val is not None:
+                    held_vks.add(vk_val)
+            elif st_type == "key_up":
+                vk_val = step.get("vk") or step.get("key")
+                if vk_val is not None:
+                    held_vks.discard(vk_val)
+            elif st_type == "move":
                 path = [step]
                 while (i + 1 < n) and steps[i + 1].get("type") == "move":
                     i += 1
@@ -724,6 +733,18 @@ class MacrowPanel(QWidget):
                 last_m["type"] = "move"
                 last_m["path_points"] = path
                 last_m["direct_jump"] = True
+                if held_vks and len(path) > 1:
+                    move_span = max(0, int(path[-1].get("dt", 0) - path[0].get("dt", 0)))
+                    if move_span >= 10:
+                        if compacted and compacted[-1].get("type") == "delay":
+                            compacted[-1]["duration"] = int(compacted[-1].get("duration", 0)) + move_span
+                            compacted[-1]["dt"] = int(last_m.get("dt", 0))
+                        else:
+                            compacted.append({
+                                "type": "delay",
+                                "duration": move_span,
+                                "dt": int(last_m.get("dt", 0)),
+                            })
                 compacted.append(last_m)
                 i += 1
                 continue

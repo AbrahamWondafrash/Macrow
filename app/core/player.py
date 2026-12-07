@@ -42,6 +42,7 @@ class MacroPlayer:
         # Background auto-repeat state for held keys
         self._repeat_lock = threading.Lock()
         self._active_repeats = set()
+        self._repeat_schedules = {}  # vk -> {"next_pulse": float, "interval": float}
         self._repeat_thread = None
 
         # Callbacks
@@ -80,6 +81,7 @@ class MacroPlayer:
 
         with self._repeat_lock:
             self._active_repeats.clear()
+            self._repeat_schedules.clear()
 
         self._repeat_thread = threading.Thread(target=self._auto_repeat_worker, daemon=True)
         self._repeat_thread.start()
@@ -127,6 +129,7 @@ class MacroPlayer:
 
         with self._repeat_lock:
             self._active_repeats.clear()
+            self._repeat_schedules.clear()
 
         self.timers.clear()
 
@@ -145,21 +148,44 @@ class MacroPlayer:
             self.on_state_changed(self.state)
 
     def _auto_repeat_worker(self):
-        """Continuously pulses held keys registered with typematic auto-repeat every 45ms."""
+        """Continuously pulses held keys registered with typematic auto-repeat according to schedule."""
+        prev_t = time.perf_counter()
         while not self._stop_requested.is_set():
             if not self.is_playing():
                 break
-            if not self._pause_requested.is_set():
-                with self._repeat_lock:
-                    vks = list(self._active_repeats)
-                for vk in vks:
-                    if self._stop_requested.is_set() or not self.is_playing():
-                        break
-                    try:
-                        self.simulator.key_down(vk)
-                    except Exception:
-                        pass
-            time.sleep(0.045)
+            now = time.perf_counter()
+            if self._pause_requested.is_set():
+                pause_dt = max(0.0, now - prev_t)
+                if pause_dt > 0:
+                    with self._repeat_lock:
+                        for sched in self._repeat_schedules.values():
+                            sched["next_pulse"] += pause_dt
+                prev_t = now
+                time.sleep(0.015)
+                continue
+
+            prev_t = now
+            to_pulse = []
+            with self._repeat_lock:
+                for vk in list(self._active_repeats):
+                    sched = self._repeat_schedules.get(vk)
+                    if sched is None:
+                        iv = 0.045 / max(0.25, self.speed)
+                        self._repeat_schedules[vk] = {"next_pulse": now + iv, "interval": iv}
+                        to_pulse.append(vk)
+                    elif now >= sched["next_pulse"]:
+                        to_pulse.append(vk)
+                        nxt = sched["next_pulse"] + sched["interval"]
+                        sched["next_pulse"] = nxt if nxt > now else (now + sched["interval"])
+
+            for vk in to_pulse:
+                if self._stop_requested.is_set() or not self.is_playing():
+                    break
+                try:
+                    self.simulator.key_down(vk)
+                except Exception:
+                    pass
+            time.sleep(0.010)
 
     def set_repeat(self, repeat):
         """Update repeat state while running. Turning off lets current pass finish."""
@@ -177,6 +203,10 @@ class MacroPlayer:
 
                 self._execute_single_pass()
 
+                with self._repeat_lock:
+                    self._active_repeats.clear()
+                    self._repeat_schedules.clear()
+
                 if self._stop_requested.is_set():
                     break
 
@@ -190,6 +220,9 @@ class MacroPlayer:
                 else:
                     break
         finally:
+            with self._repeat_lock:
+                self._active_repeats.clear()
+                self._repeat_schedules.clear()
             self.timers.clear()
             if self.on_step_executing:
                 try:
@@ -357,10 +390,6 @@ class MacroPlayer:
             if self._stop_requested.is_set():
                 break
 
-            # Inter-step interval (if not delay node)
-            if curr_step.get("type") != "delay":
-                time.sleep(max(0.005, 0.030 / self.speed))
-
             # Determine next step
             if "found_next" in curr_step or "miss_next" in curr_step:
                 next_id = curr_step.get("found_next") if cond_res else curr_step.get("miss_next")
@@ -369,10 +398,16 @@ class MacroPlayer:
             else:
                 next_id = curr_step.get("next")
 
+            next_step = step_map.get(next_id) if next_id else None
+
+            # Inter-step interval (skip when current OR next step is already an explicit delay node)
+            if curr_step.get("type") != "delay" and (not next_step or next_step.get("type") != "delay"):
+                time.sleep(max(0.005, 0.030 / self.speed))
+
             if not next_id:
                 break
 
-            curr_step = step_map.get(next_id)
+            curr_step = next_step
 
     def _resolve_coord(self, val, default=None):
         if val is None:
@@ -550,8 +585,12 @@ class MacroPlayer:
 
                 if hold_dur > 0:
                     wait_sec = (hold_dur / 1000.0) / self.speed
+                    rep_delay_ms = max(0, int(step.get("repeat_delay", 0) or 0))
+                    rep_iv_ms = max(15, int(step.get("repeat_interval", 45) or 45))
+                    first_pulse_sec = ((rep_delay_ms if rep_delay_ms > 0 else rep_iv_ms) / 1000.0) / self.speed
+                    iv_sec = (rep_iv_ms / 1000.0) / self.speed
                     start_t = time.perf_counter()
-                    last_pulse = start_t
+                    next_pulse = start_t + first_pulse_sec
                     while (time.perf_counter() - start_t) < wait_sec:
                         if self._stop_requested.is_set():
                             self.simulator.key_up(vk)
@@ -562,17 +601,26 @@ class MacroPlayer:
                                 self.simulator.key_up(vk)
                                 return False
                         now = time.perf_counter()
-                        if auto_repeat and (now - last_pulse) >= 0.045:
+                        if auto_repeat and now >= next_pulse:
                             self.simulator.key_down(vk)
-                            last_pulse = now
+                            next_pulse = now + iv_sec
                         time.sleep(0.010)
                     self.simulator.key_up(vk)
                 else:
                     # Indefinite hold ("Until Release"):
                     # If auto_repeat enabled, register with background repeat worker to pulse until key_up
                     if auto_repeat:
+                        rep_delay_ms = max(0, int(step.get("repeat_delay", 0) or 0))
+                        rep_iv_ms = max(15, int(step.get("repeat_interval", 45) or 45))
+                        now = time.perf_counter()
+                        first_wait_sec = ((rep_delay_ms if rep_delay_ms > 0 else rep_iv_ms) / 1000.0) / self.speed
+                        iv_sec = (rep_iv_ms / 1000.0) / self.speed
                         with self._repeat_lock:
                             self._active_repeats.add(vk)
+                            self._repeat_schedules[vk] = {
+                                "next_pulse": now + first_wait_sec,
+                                "interval": iv_sec,
+                            }
             return True
 
         elif st_type == "key_up":
@@ -580,6 +628,7 @@ class MacroPlayer:
             if vk is not None:
                 with self._repeat_lock:
                     self._active_repeats.discard(vk)
+                    self._repeat_schedules.pop(vk, None)
                 self.simulator.key_up(vk)
             return True
 
